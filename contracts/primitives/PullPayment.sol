@@ -31,6 +31,7 @@ abstract contract PullPayment is ReentrancyGuard {
 
     error ZeroAddress();
     error NothingClaimable();
+    error TransferFailed();
 
     /// @notice Token this contract pays out in. Immutable in every implementation.
     function payoutToken() public view virtual returns (address);
@@ -68,7 +69,7 @@ abstract contract PullPayment is ReentrancyGuard {
             // Restore state rather than trapping funds; caller retries with another address.
             claimable[msg.sender] = amount;
             totalClaimable += amount;
-            revert("PullPayment: transfer failed");
+            revert TransferFailed();
         }
 
         emit Claimed(msg.sender, to, amount);
