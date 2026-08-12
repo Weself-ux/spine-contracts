@@ -1,0 +1,6 @@
+out/
+cache/
+.env
+*.pem
+*-recovery-file.json
+node_modules/
