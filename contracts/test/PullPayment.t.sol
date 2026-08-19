@@ -16,8 +16,12 @@ contract MockUSDC {
     function setReturnsFalse(bool b) external { returnsFalse = b; }
 
     function transfer(address to, uint256 amount) external returns (bool) {
+        // Arc reverts a transfer TO a blocked address at runtime. There is no
+        // blocked-SENDER case to model: a blocked address cannot originate any
+        // transaction at all, because gas is USDC and paying it is a transfer from
+        // a blocked origin. Measured against 0x70997970...79C8 on testnet. Modelling
+        // it here would let tests pass that describe scenarios the chain forbids.
         require(!blocked[to], "blocked recipient");
-        require(!blocked[msg.sender], "blocked sender");
         if (returnsFalse) return false;
         require(balanceOf[msg.sender] >= amount, "insufficient");
         balanceOf[msg.sender] -= amount;
@@ -84,7 +88,7 @@ contract PullPaymentTest is Test {
     }
 
     /// @notice A failed claim must restore state, never trap funds.
-    function test_FailedClaimRestoresState() public {
+    function test_FailedClaimRevertsAndPreservesBalance() public {
         usdc.setBlocked(alice, true);
         h.payOrCredit(alice, 100_000);
         usdc.setBlocked(clean, true);

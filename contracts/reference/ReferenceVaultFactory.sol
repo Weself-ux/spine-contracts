@@ -3,9 +3,21 @@ pragma solidity ^0.8.24;
 
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 import {IWeselfVaultFactory} from "../interfaces/IWeselfVaultFactory.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
 /// @notice Minimal vault: holds USDC for exactly one owner, who alone can withdraw.
 contract ReferenceVault {
+    using SafeERC20 for IERC20;
+
+    address public constant USDC = 0x3600000000000000000000000000000000000000;
+
+    event Withdrawn(address indexed to, uint256 amount);
+
+    error NotOwner();
+    error ZeroTo();
+    error NothingToSweep();
+
     address public owner;
     bool private initialised;
 
@@ -15,7 +27,37 @@ contract ReferenceVault {
         owner = o;
     }
 
+    /// @notice Accepts a native USDC send.
+    /// @dev NOT dead code on Arc. Native USDC and the ERC-20 at 0x3600...0000 share
+    ///      one balance through the precompile, so a plain value transfer here raises
+    ///      the same balance withdrawTo sweeps. Without this, that send reverts.
+    ///      The executor never invokes it -- it moves value through the ERC-20
+    ///      interface, which Arc permits to a contract with no receive() at all.
     receive() external payable {}
+
+    /// @notice Move the full USDC balance out. Owner only.
+    /// @dev A vault with no exit is not a vault. This function is why the ecosystem
+    ///      guarantee reads "griefing, not theft": a compromised spine can only move a
+    ///      user's funds somewhere that user can still empty. Any product factory
+    ///      copying this reference MUST carry an equivalent.
+    ///
+    ///      Sweeps the ERC-20 balance, which covers value that arrived either way.
+    ///      No ReentrancyGuard: there is no state to corrupt and ERC-20 transfer does
+    ///      not call back. No amount parameter: this is a reference, not a product
+    ///      vault -- those will want partial withdrawal.
+    ///
+    ///      This is NOT a blocklist escape hatch. A blocklisted address cannot
+    ///      originate any transaction on Arc, because gas is USDC and paying it is a
+    ///      transfer from a blocked origin. It serves an owner choosing a different
+    ///      destination, nothing more.
+    function withdrawTo(address to) external returns (uint256 amount) {
+        if (msg.sender != owner) revert NotOwner();
+        if (to == address(0)) revert ZeroTo();
+        amount = IERC20(USDC).balanceOf(address(this));
+        if (amount == 0) revert NothingToSweep();
+        IERC20(USDC).safeTransfer(to, amount);
+        emit Withdrawn(to, amount);
+    }
 }
 
 /// @title ReferenceVaultFactory

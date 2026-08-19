@@ -65,6 +65,7 @@ contract PolicyExecutorTest is Test {
     address keeper = address(0x4EE9);
     address user   = address(0x5E12);
     address other  = address(0x0DDD);
+    address guard  = address(0x6AAA);
 
     bytes32 constant SUBJECT = keccak256("weself_id:user");
     uint256 constant DAILY   = 150_000;   // 0.15 USDC, 6dp
@@ -81,7 +82,7 @@ contract PolicyExecutorTest is Test {
 
         ex = new PolicyExecutor(owner, 0, DAILY);
         vm.startPrank(owner);
-        ex.setFactory(address(factory), true);
+        ex.allowFactory(address(factory));
         ex.setKeeper(keeper, true);
         vm.stopPrank();
 
@@ -107,7 +108,7 @@ contract PolicyExecutorTest is Test {
 
     function test_RegisterRule() public {
         PolicyExecutor.Rule memory r = _register();
-        (address u, bool rev, uint88 tot) = ex.state(ex.ruleHash(r));
+        (address u, bool rev, uint88 tot, ) = ex.state(ex.ruleHash(r));
         assertEq(u, user); assertFalse(rev); assertEq(tot, 0);
     }
 
@@ -191,7 +192,7 @@ contract PolicyExecutorTest is Test {
 
         assertEq(MockUSDC(USDC).balanceOf(dest), 50_000);
         assertEq(MockUSDC(USDC).balanceOf(user), 9_950_000);
-        (, , uint88 tot) = ex.state(ex.ruleHash(r));
+        (, , uint88 tot, ) = ex.state(ex.ruleHash(r));
         assertEq(tot, 50_000);
     }
 
@@ -301,7 +302,7 @@ contract PolicyExecutorTest is Test {
         ex.execute(r, 100_000, keccak256("k3"));
         vm.stopPrank();
 
-        (, , uint88 tot) = ex.state(ex.ruleHash(r));
+        (, , uint88 tot, ) = ex.state(ex.ruleHash(r));
         assertEq(tot, 200_000);
     }
 
@@ -337,7 +338,7 @@ contract PolicyExecutorTest is Test {
         EvilFactory evil = new EvilFactory();
         evil.setOwner(SUBJECT, user);
         vm.prank(owner);
-        ex.setFactory(address(evil), true);
+        ex.allowFactory(address(evil));
 
         PolicyExecutor.Rule memory r = _rule();
         r.factory = address(evil);
@@ -374,13 +375,13 @@ contract PolicyExecutorTest is Test {
         assertTrue(ex2.keepers(keeper), "keeper rotation must be instant");
     }
 
-    function test_FactoryChangeIsTimelocked() public {
+    function test_AllowFactoryIsTimelocked() public {
         PolicyExecutor ex2 = new PolicyExecutor(owner, 48 hours, DAILY);
         vm.startPrank(owner);
-        ex2.setFactory(address(factory), true);
+        ex2.allowFactory(address(factory));
         assertFalse(ex2.factories(address(factory)), "must only propose");
         vm.warp(block.timestamp + 48 hours);
-        ex2.setFactory(address(factory), true);
+        ex2.allowFactory(address(factory));
         assertTrue(ex2.factories(address(factory)));
         vm.stopPrank();
     }
@@ -415,8 +416,342 @@ contract PolicyExecutorTest is Test {
         }
         vm.stopPrank();
 
-        (, , uint88 tot) = ex.state(ex.ruleHash(r));
+        (, , uint88 tot, ) = ex.state(ex.ruleHash(r));
         assertLe(uint256(tot), uint256(TOTAL));
         assertEq(MockUSDC(USDC).balanceOf(factory.predictVault(SUBJECT)), uint256(tot));
     }
+
+    // ------------------------------------------------------ authority asymmetry
+
+    /// @notice Granting authority waits; removing it never does. Without the split,
+    ///         the only instant answer to a compromised factory is pause(), which
+    ///         halts auto-save for every product at once.
+    function test_RevokeFactoryIsInstant() public {
+        PolicyExecutor ex2 = new PolicyExecutor(owner, 48 hours, DAILY);
+        vm.startPrank(owner);
+        ex2.allowFactory(address(factory));
+        vm.warp(block.timestamp + 48 hours);
+        ex2.allowFactory(address(factory));
+        assertTrue(ex2.factories(address(factory)));
+
+        ex2.revokeFactory(address(factory));
+        assertFalse(ex2.factories(address(factory)), "revocation must never wait");
+        vm.stopPrank();
+    }
+
+    function test_GuardianCanRevokeFactoryNotAllow() public {
+        vm.prank(owner);
+        ex.setGuardian(guard);
+
+        vm.prank(guard);
+        ex.revokeFactory(address(factory));
+        assertFalse(ex.factories(address(factory)), "guardian may remove authority");
+
+        vm.prank(guard);
+        vm.expectRevert();
+        ex.allowFactory(address(factory));
+    }
+
+    /// @notice Revocation must survive a halt, or pause is the only lever there is.
+    function test_RevokeFactoryWorksWhilePaused() public {
+        vm.startPrank(owner);
+        ex.pause();
+        ex.revokeFactory(address(factory));
+        assertFalse(ex.factories(address(factory)));
+        vm.stopPrank();
+    }
+
+    function test_AllowFactoryRejectsEOA() public {
+        vm.prank(owner);
+        vm.expectRevert(PolicyExecutor.NotAContract.selector);
+        ex.allowFactory(address(0xE0A));
+    }
+
+    function test_AllowFactoryRejectsZeroAddress() public {
+        vm.prank(owner);
+        vm.expectRevert();
+        ex.allowFactory(address(0));
+    }
+
+    /// @notice IWeselfVaultFactory requires predictVault never to revert for an
+    ///         unknown id. A factory breaking that contract cannot be registered.
+    function test_AllowFactoryRejectsRevertingPredict() public {
+        RevertingPredictFactory bad = new RevertingPredictFactory();
+        vm.prank(owner);
+        vm.expectRevert();
+        ex.allowFactory(address(bad));
+    }
+
+    function test_RenounceOwnershipDisabledOnExecutor() public {
+        vm.prank(owner);
+        vm.expectRevert();
+        ex.renounceOwnership();
+        assertEq(ex.owner(), owner, "ownership must survive");
+    }
+
+    // -------------------------------------------------------- destination pinning
+
+    function test_DestinationPinnedAtRegistration() public {
+        PolicyExecutor.Rule memory r = _register();
+        (, , , address dest) = ex.state(ex.ruleHash(r));
+        assertEq(dest, factory.predictVault(SUBJECT), "destination must be pinned");
+    }
+
+    /// @notice THE guarantee. A factory that changes its derivation after the user
+    ///         consented cannot redirect that user money -- it can only fail.
+    function test_FactoryCannotRedirectAfterRegistration() public {
+        MutableFactory mf = new MutableFactory();
+        mf.setOwner(SUBJECT, user);
+        vm.prank(owner);
+        ex.allowFactory(address(mf));
+
+        PolicyExecutor.Rule memory r = _rule();
+        r.factory = address(mf);
+        vm.prank(user);
+        ex.registerRule(r);
+
+        (, , , address pinned) = ex.state(ex.ruleHash(r));
+        assertEq(pinned, mf.predictVault(SUBJECT));
+
+        mf.setTwist(1);
+        assertTrue(mf.predictVault(SUBJECT) != pinned, "mock must actually move");
+
+        vm.prank(keeper);
+        vm.expectRevert(PolicyExecutor.DestinationMismatch.selector);
+        ex.execute(r, 50_000, keccak256("k1"));
+    }
+
+    function test_ZeroPredictionRejectedAtRegistration() public {
+        ZeroPredictFactory zf = new ZeroPredictFactory();
+        vm.prank(owner);
+        ex.allowFactory(address(zf));
+
+        PolicyExecutor.Rule memory r = _rule();
+        r.factory = address(zf);
+        vm.prank(user);
+        vm.expectRevert(PolicyExecutor.BadDestination.selector);
+        ex.registerRule(r);
+    }
+
+    // ----------------------------------------------------------------- the clock
+
+    function test_CurrentPeriodMatchesChainTime() public view {
+        assertEq(ex.currentPeriod(1 days), uint64(block.timestamp / 1 days));
+        assertEq(ex.currentPeriod(3600), uint64(block.timestamp / 3600));
+    }
+
+    function test_CurrentPeriodRejectsZero() public {
+        vm.expectRevert(PolicyExecutor.BadPeriod.selector);
+        ex.currentPeriod(0);
+    }
+
+    /// @notice The velocity window and a keeper period index MUST be one function.
+    ///         A disagreement produces a different idempotency key, not a collision,
+    ///         so the consumed map cannot catch the resulting double-execution.
+    function test_VelocityWindowUsesCurrentPeriod() public {
+        PolicyExecutor.Rule memory r = _register();
+        vm.prank(keeper);
+        ex.execute(r, 100_000, keccak256("k1"));
+        (uint64 day, ) = ex.velocity(user);
+        assertEq(day, ex.currentPeriod(1 days), "velocity day must be currentPeriod");
+    }
+
+    // ------------------------------------------------------------- coverage gaps
+
+    /// @notice setDailyLimit body had never executed in any test.
+    function test_SetDailyLimitChangesTheCeiling() public {
+        vm.prank(owner);
+        ex.setDailyLimit(500_000);
+        assertEq(ex.dailyLimit(), 500_000);
+
+        PolicyExecutor.Rule memory r = _register();
+        vm.startPrank(keeper);
+        ex.execute(r, 100_000, keccak256("k1"));
+        ex.execute(r, 100_000, keccak256("k2"));
+        ex.execute(r, 100_000, keccak256("k3"));
+        vm.stopPrank();
+        (, uint192 spent) = ex.velocity(user);
+        assertEq(spent, 300_000, "a raised ceiling must actually permit more");
+    }
+
+    /// @notice A rule valid at registration that expires before the keeper fires.
+    ///         The realistic auto-save failure, and the execute-side expiry branch.
+    function test_ExpiryCheckedAtExecutionNotOnlyRegistration() public {
+        PolicyExecutor.Rule memory r = _register();
+        vm.warp(uint256(r.expiry) + 1);
+        vm.prank(keeper);
+        vm.expectRevert(PolicyExecutor.Expired.selector);
+        ex.execute(r, 50_000, keccak256("k1"));
+    }
+
+    function test_ZeroMaxPerExecutionRejected() public {
+        PolicyExecutor.Rule memory r = _rule();
+        r.maxPerExecution = 0;
+        vm.prank(user);
+        vm.expectRevert(PolicyExecutor.BadCaps.selector);
+        ex.registerRule(r);
+    }
+
+    function test_DoubleRevokeReverts() public {
+        PolicyExecutor.Rule memory r = _register();
+        bytes32 h = ex.ruleHash(r);
+        vm.startPrank(user);
+        ex.revokeRule(h);
+        vm.expectRevert(PolicyExecutor.AlreadyRevoked.selector);
+        ex.revokeRule(h);
+        vm.stopPrank();
+    }
+
+    /// @notice FOOTGUN, pinned: a revoked rule can never be re-registered with the
+    ///         same parameters. Any off/on toggle in a product UI MUST increment
+    ///         salt, or the second enable reverts and reads as a bug.
+    function test_RevokedRuleCannotBeReRegistered() public {
+        PolicyExecutor.Rule memory r = _register();
+        vm.startPrank(user);
+        ex.revokeRule(ex.ruleHash(r));
+        vm.expectRevert(PolicyExecutor.AlreadyRegistered.selector);
+        ex.registerRule(r);
+
+        r.salt = 1;
+        ex.registerRule(r);
+        vm.stopPrank();
+    }
+
+    // ------------------------------------------- timelock, via a real consumer
+
+    /// @dev TimelockedAdmin's own suite drives a Harness that sets a uint256. These
+    ///      drive the same paths through PolicyExecutor, which is what actually
+    ///      ships. Every one below is a mainnet runbook operation.
+
+    function test_ConstructorRejectsDelayAboveMax() public {
+        vm.expectRevert();
+        new PolicyExecutor(owner, 31 days, DAILY);
+    }
+
+    function test_ConstructorRejectsDailyLimitTooLarge() public {
+        vm.expectRevert(PolicyExecutor.DailyLimitTooLarge.selector);
+        new PolicyExecutor(owner, 0, uint256(type(uint192).max) + 1);
+    }
+
+    function test_ZeroDelayExecutesImmediatelyOnExecutor() public {
+        vm.prank(owner);
+        ex.setDailyLimit(400_000);
+        assertEq(ex.dailyLimit(), 400_000, "delay 0 must execute in one call");
+    }
+
+    function test_AllowFactoryTooEarly() public {
+        PolicyExecutor ex2 = new PolicyExecutor(owner, 48 hours, DAILY);
+        vm.startPrank(owner);
+        ex2.allowFactory(address(factory));
+        vm.warp(block.timestamp + 48 hours - 1);
+        vm.expectRevert();
+        ex2.allowFactory(address(factory));
+        vm.stopPrank();
+    }
+
+    function test_AllowFactoryGoesStale() public {
+        PolicyExecutor ex2 = new PolicyExecutor(owner, 48 hours, DAILY);
+        vm.startPrank(owner);
+        ex2.allowFactory(address(factory));
+        vm.warp(block.timestamp + 48 hours + ex2.GRACE_PERIOD() + 1);
+        vm.expectRevert();
+        ex2.allowFactory(address(factory));
+        assertFalse(ex2.factories(address(factory)), "stale must not take effect");
+        vm.stopPrank();
+    }
+
+    /// @notice THE RUNBOOK TRAP. A proposal past its grace period blocks that exact
+    ///         call forever. cancelProposal is the only way out, and the id has to be
+    ///         reconstructed from calldata off-chain -- there is no enumeration.
+    function test_CancelProposalUnblocksAStaleCall() public {
+        PolicyExecutor ex2 = new PolicyExecutor(owner, 48 hours, DAILY);
+        bytes32 id = keccak256(abi.encodeCall(PolicyExecutor.allowFactory, (address(factory))));
+        vm.startPrank(owner);
+        ex2.allowFactory(address(factory));
+        assertEq(ex2.etaOf(id), block.timestamp + 48 hours);
+
+        vm.warp(block.timestamp + 48 hours + ex2.GRACE_PERIOD() + 1);
+        ex2.cancelProposal(id);
+        assertEq(ex2.etaOf(id), 0, "cancel must clear the stale proposal");
+
+        ex2.allowFactory(address(factory));
+        vm.warp(block.timestamp + 48 hours);
+        ex2.allowFactory(address(factory));
+        assertTrue(ex2.factories(address(factory)), "registerable again after cancel");
+        vm.stopPrank();
+    }
+
+    function test_CancelNothingReverts() public {
+        vm.prank(owner);
+        vm.expectRevert();
+        ex.cancelProposal(keccak256("nothing"));
+    }
+
+    function test_SetDelayCannotDecrease() public {
+        PolicyExecutor ex2 = new PolicyExecutor(owner, 48 hours, DAILY);
+        vm.startPrank(owner);
+        ex2.setDelay(24 hours);
+        vm.warp(block.timestamp + 48 hours);
+        vm.expectRevert();
+        ex2.setDelay(24 hours);
+        vm.stopPrank();
+    }
+
+    // --------------------------------------------------------- remaining gaps
+
+    /// @notice The payoff of the asymmetry ruling: revoking a factory must stop an
+    ///         EXISTING rule, not merely block new ones. Unreachable any other way,
+    ///         since registerRule already refuses an unregistered factory.
+    function test_RevokedFactoryStopsAnExistingRule() public {
+        PolicyExecutor.Rule memory r = _register();
+        vm.prank(owner);
+        ex.revokeFactory(address(factory));
+        vm.prank(keeper);
+        vm.expectRevert(PolicyExecutor.FactoryNotRegistered.selector);
+        ex.execute(r, 50_000, keccak256("k1"));
+    }
+
+    function test_MaxTotalAboveUint88Rejected() public {
+        PolicyExecutor.Rule memory r = _rule();
+        r.maxTotal = type(uint128).max;
+        vm.prank(user);
+        vm.expectRevert(PolicyExecutor.BadCaps.selector);
+        ex.registerRule(r);
+    }
+}
+
+/// @dev Conformant, but can change its own prediction on demand.
+contract MutableFactory is IWeselfVaultFactory {
+    mapping(bytes32 => address) public owners;
+    mapping(bytes32 => bool) private deployed;
+    uint256 public twist;
+    function setOwner(bytes32 id, address o) external { owners[id] = o; }
+    function setTwist(uint256 t) external { twist = t; }
+    function predictVault(bytes32 id) public view returns (address) {
+        return address(uint160(uint256(keccak256(abi.encode(address(this), id, twist)))));
+    }
+    function isDeployed(bytes32 id) external view returns (bool) { return deployed[id]; }
+    function ensureVault(bytes32 id) external returns (address) {
+        deployed[id] = true;
+        return predictVault(id);
+    }
+    function isSoleOwner(bytes32 id, address a) external view returns (bool) {
+        return owners[id] == a && a != address(0);
+    }
+}
+
+/// @dev Breaks the interface: predictVault MUST NOT revert for an unknown id.
+contract RevertingPredictFactory is IWeselfVaultFactory {
+    function predictVault(bytes32) external pure returns (address) { revert("no"); }
+    function isDeployed(bytes32) external pure returns (bool) { return false; }
+    function ensureVault(bytes32) external pure returns (address) { return address(0); }
+    function isSoleOwner(bytes32, address) external pure returns (bool) { return true; }
+}
+
+/// @dev Registerable, but no rule may name it: a zero destination is not a vault.
+contract ZeroPredictFactory is IWeselfVaultFactory {
+    function predictVault(bytes32) external pure returns (address) { return address(0); }
+    function isDeployed(bytes32) external pure returns (bool) { return false; }
+    function ensureVault(bytes32) external pure returns (address) { return address(0); }
+    function isSoleOwner(bytes32, address) external pure returns (bool) { return true; }
 }

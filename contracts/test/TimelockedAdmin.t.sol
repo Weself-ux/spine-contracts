@@ -20,6 +20,7 @@ contract TimelockedAdminTest is Test {
     Harness h;
     address owner = address(0xA11CE);
     address notOwner = address(0xB0B);
+    address guard = address(0x6AAA);
     uint48 constant DELAY = 48 hours;
 
     function setUp() public { h = new Harness(owner, 0); }
@@ -168,5 +169,139 @@ contract TimelockedAdminTest is Test {
         vm.prank(notOwner);
         h.acceptOwnership();
         assertEq(h.owner(), notOwner);
+    }
+
+    // ------------------------------------------------------------------ guardian
+
+    function test_GuardianDefaultsToOwner() public view {
+        assertEq(h.guardian(), owner, "guardian must start as the owner");
+    }
+
+    function test_GuardianCanPauseNotUnpause() public {
+        vm.prank(owner);
+        h.setGuardian(guard);
+        assertEq(h.guardian(), guard);
+
+        vm.prank(guard);
+        h.pause();
+        assertTrue(h.paused(), "guardian must be able to pause");
+
+        vm.prank(guard);
+        vm.expectRevert();
+        h.unpause();
+
+        vm.prank(owner);
+        h.unpause();
+        assertFalse(h.paused());
+    }
+
+    /// @notice A guardian key can cost availability, never continuity. It may only
+    ///         ever reduce authority, so no parameter is reachable from it.
+    function test_GuardianCannotSetParameters() public {
+        vm.prank(owner);
+        h.setGuardian(guard);
+
+        vm.startPrank(guard);
+        vm.expectRevert();
+        h.setValue(42);
+        vm.expectRevert();
+        h.setDelay(1 hours);
+        vm.expectRevert();
+        h.clearGuardian();
+        vm.stopPrank();
+    }
+
+    function test_SetGuardianIsTimelocked() public {
+        _arm();
+        vm.startPrank(owner);
+        h.setGuardian(guard);
+        assertEq(h.guardian(), owner, "granting must only propose");
+        vm.warp(block.timestamp + DELAY);
+        h.setGuardian(guard);
+        assertEq(h.guardian(), guard);
+        vm.stopPrank();
+    }
+
+    /// @notice The zero check sits BEFORE timelocked. If it sat in the body instead,
+    ///         this call would propose silently and only revert two days later.
+    function test_SetGuardianZeroRevertsOnPropose() public {
+        _arm();
+        vm.prank(owner);
+        vm.expectRevert(TimelockedAdmin.ZeroAddressNotAllowed.selector);
+        h.setGuardian(address(0));
+    }
+
+    /// @notice Granting waits. Removing never does.
+    function test_ClearGuardianIsInstant() public {
+        _arm();
+        vm.prank(owner);
+        h.clearGuardian();
+        assertEq(h.guardian(), address(0), "removal must not wait");
+    }
+
+    function test_ClearGuardianTwiceReverts() public {
+        vm.startPrank(owner);
+        h.clearGuardian();
+        vm.expectRevert(TimelockedAdmin.NoGuardian.selector);
+        h.clearGuardian();
+        vm.stopPrank();
+    }
+
+    function test_PauseRevertsToOwnerOnlyAfterClear() public {
+        vm.startPrank(owner);
+        h.setGuardian(guard);
+        h.clearGuardian();
+        vm.stopPrank();
+
+        vm.prank(guard);
+        vm.expectRevert(TimelockedAdmin.NotOwnerOrGuardian.selector);
+        h.pause();
+
+        vm.prank(owner);
+        h.pause();
+        assertTrue(h.paused());
+    }
+
+    // -------------------------------------------------------- renounce and etaOf
+
+    /// @notice One call would zero the owner of an immutable contract, destroying
+    ///         pause, factory revocation and keeper rotation with no recovery.
+    function test_RenounceIsDisabled() public {
+        vm.prank(owner);
+        vm.expectRevert(TimelockedAdmin.RenounceDisabled.selector);
+        h.renounceOwnership();
+        assertEq(h.owner(), owner, "ownership must survive");
+    }
+
+    function test_RenounceIsDisabledForEveryone() public {
+        vm.prank(notOwner);
+        vm.expectRevert(TimelockedAdmin.RenounceDisabled.selector);
+        h.renounceOwnership();
+    }
+
+    function test_EtaOfIsZeroWhenNothingPending() public view {
+        assertEq(h.etaOf(keccak256("nothing")), 0);
+    }
+
+    function test_EtaOfReflectsPendingProposal() public {
+        _arm();
+        bytes32 id = keccak256(abi.encodeCall(Harness.setValue, (42)));
+        vm.startPrank(owner);
+        h.setValue(42);
+        assertEq(h.etaOf(id), block.timestamp + DELAY, "eta is proposedAt plus delay");
+        vm.warp(block.timestamp + DELAY);
+        h.setValue(42);
+        assertEq(h.etaOf(id), 0, "executing must clear it");
+        vm.stopPrank();
+    }
+
+    function test_EtaOfClearsAfterCancel() public {
+        _arm();
+        bytes32 id = keccak256(abi.encodeCall(Harness.setValue, (42)));
+        vm.startPrank(owner);
+        h.setValue(42);
+        h.cancelProposal(id);
+        assertEq(h.etaOf(id), 0, "cancel must clear it");
+        vm.stopPrank();
     }
 }

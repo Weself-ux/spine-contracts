@@ -10,10 +10,25 @@ interface IERC20Minimal {
 /// @title PullPayment
 /// @notice Push-with-pull-fallback. Extracted from TipRouter, GroupVault and the
 ///         Safemi vault, which each implemented this independently for the same reason.
-/// @dev Arc's USDC reverts transfers to blocklisted addresses AT RUNTIME. A push that
+/// @dev Arc's USDC reverts transfers TO blocklisted addresses AT RUNTIME. A push that
 ///      reverts must never revert the caller's whole transaction, or one blocklisted
 ///      recipient bricks a payout for everyone. So: attempt the push, and on any
 ///      failure credit a claimable balance instead.
+///
+///      THIS IS NOT A BLOCKLIST ESCAPE HATCH, and any doc saying otherwise is wrong.
+///      A blocklisted address cannot originate ANY transaction on Arc: gas is USDC,
+///      so paying it is a transfer from a blocked origin. Measured against the seeded
+///      address 0x70997970...79C8, which holds funds and still fails gas estimation.
+///      What this primitive actually guarantees is PRESERVATION: the amount is not
+///      seized, not burned, and not claimable by any operator -- there is no admin
+///      path here and there must never be one -- it waits, attributable, until the
+///      block lifts. withdrawClaimableTo then serves a recipient whose push failed
+///      for a NON-blocklist reason, or who wants the funds at a second address.
+///
+///      TRANSFER CONVENTION, ecosystem doctrine: use a low-level call with an
+///      explicit return check where a failed transfer must be CAUGHT and credited
+///      (_payOrCredit). Use SafeERC20 where a failed transfer must REVERT the whole
+///      operation (withdrawClaimableTo). Never one convention throughout.
 ///
 ///      Deliberately absent: any assertion on this contract's own balance. Native and
 ///      ERC-20 USDC share one ledger on Arc, so anyone can donate dust. A zero-balance
@@ -55,8 +70,13 @@ abstract contract PullPayment is ReentrancyGuard {
     }
 
     /// @notice Claim an owed balance to an address of the caller's choosing.
-    /// @dev The escape hatch: a blocklisted recipient nominates an address that is not.
-    ///      Without this, credited funds would be permanently stranded.
+    /// @dev Serves a recipient whose push failed for a non-blocklist reason, or who
+    ///      wants the funds somewhere else. NOT a blocklist escape hatch: see the
+    ///      contract header. A blocked address cannot call this or anything else.
+    ///
+    ///      Reverting is correct here -- unlike _payOrCredit, there is no unrelated
+    ///      leg to protect -- so the failure path simply reverts and unwinds the
+    ///      state changes above it. No manual restore: a revert already does that.
     function withdrawClaimableTo(address to) external nonReentrant returns (uint256 amount) {
         if (to == address(0)) revert ZeroAddress();
         amount = claimable[msg.sender];
@@ -65,12 +85,7 @@ abstract contract PullPayment is ReentrancyGuard {
         claimable[msg.sender] = 0;
         totalClaimable -= amount;
 
-        if (!_tryTransfer(to, amount)) {
-            // Restore state rather than trapping funds; caller retries with another address.
-            claimable[msg.sender] = amount;
-            totalClaimable += amount;
-            revert TransferFailed();
-        }
+        if (!_tryTransfer(to, amount)) revert TransferFailed();
 
         emit Claimed(msg.sender, to, amount);
     }
@@ -78,6 +93,11 @@ abstract contract PullPayment is ReentrancyGuard {
     /// @dev Non-reverting ERC-20 transfer. Low-level call handles tokens that return
     ///      nothing as well as those returning bool. No recipient code executes on an
     ///      ERC-20 transfer, so there is no gas-griefing vector here.
+    ///
+    ///      The returns-false branch is UNREACHABLE with Arc USDC, which reverts and
+    ///      never returns false. It is retained deliberately: payoutToken() is virtual,
+    ///      this primitive is not USDC-only by construction, and a correct defensive
+    ///      branch that costs nothing is not dead code.
     function _tryTransfer(address to, uint256 amount) private returns (bool) {
         (bool success, bytes memory data) = payoutToken().call(
             abi.encodeCall(IERC20Minimal.transfer, (to, amount))

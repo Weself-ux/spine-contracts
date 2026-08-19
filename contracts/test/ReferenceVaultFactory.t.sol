@@ -8,6 +8,8 @@ contract ReferenceVaultFactoryTest is Test {
     ReferenceVaultFactory f;
     address alice = address(0xA11CE);
     address mallory = address(0x4A11);
+    address other = address(0x0DDD);
+    address constant USDC = 0x3600000000000000000000000000000000000000;
     bytes32 constant WID = keccak256("weself_id:alice");
 
     function setUp() public { f = new ReferenceVaultFactory(); }
@@ -111,5 +113,105 @@ contract ReferenceVaultFactoryTest is Test {
     function testFuzz_IdIsUniquePerOwner(address a, address b) public view {
         vm.assume(a != b);
         assertTrue(f.idFor(WID, a) != f.idFor(WID, b));
+    }
+
+    // ------------------------------------------------------------- withdrawTo
+
+    /// @dev Etches a token at the Arc USDC address and funds a bound vault.
+    function _vaultWith(uint256 amount) internal returns (address v) {
+        vm.etch(USDC, address(new MockUSDC()).code);
+        bytes32 id = _bind(alice);
+        v = f.ensureVault(id);
+        if (amount > 0) MockUSDC(USDC).mint(v, amount);
+    }
+
+    /// @notice A vault with no exit is not a vault. This is the function the whole
+    ///         "griefing, not theft" guarantee rests on: a compromised spine can only
+    ///         move a user funds somewhere that user can still empty.
+    function test_OwnerCanWithdrawFullBalance() public {
+        address v = _vaultWith(1_000_000);
+        assertEq(MockUSDC(USDC).balanceOf(v), 1_000_000);
+
+        vm.expectEmit(true, false, false, true, v);
+        emit ReferenceVault.Withdrawn(alice, 1_000_000);
+        vm.prank(alice);
+        uint256 swept = ReferenceVault(payable(v)).withdrawTo(alice);
+
+        assertEq(swept, 1_000_000, "must return the amount swept");
+        assertEq(MockUSDC(USDC).balanceOf(alice), 1_000_000);
+        assertEq(MockUSDC(USDC).balanceOf(v), 0, "must sweep the full balance");
+    }
+
+    /// @notice The surviving purpose of withdrawTo: an owner choosing a different
+    ///         destination. NOT a blocklist escape hatch -- a blocklisted address
+    ///         cannot originate any transaction on Arc, because gas is USDC and
+    ///         paying it is a transfer from a blocked origin.
+    function test_OwnerCanWithdrawToADifferentAddress() public {
+        address v = _vaultWith(250_000);
+        vm.prank(alice);
+        ReferenceVault(payable(v)).withdrawTo(other);
+        assertEq(MockUSDC(USDC).balanceOf(other), 250_000);
+        assertEq(MockUSDC(USDC).balanceOf(alice), 0);
+    }
+
+    function test_NonOwnerCannotWithdraw() public {
+        address v = _vaultWith(1_000_000);
+        vm.prank(mallory);
+        vm.expectRevert(ReferenceVault.NotOwner.selector);
+        ReferenceVault(payable(v)).withdrawTo(mallory);
+        assertEq(MockUSDC(USDC).balanceOf(v), 1_000_000, "balance must be untouched");
+    }
+
+    function test_WithdrawToZeroReverts() public {
+        address v = _vaultWith(1_000_000);
+        vm.prank(alice);
+        vm.expectRevert(ReferenceVault.ZeroTo.selector);
+        ReferenceVault(payable(v)).withdrawTo(address(0));
+    }
+
+    function test_WithdrawEmptyVaultReverts() public {
+        address v = _vaultWith(0);
+        vm.prank(alice);
+        vm.expectRevert(ReferenceVault.NothingToSweep.selector);
+        ReferenceVault(payable(v)).withdrawTo(alice);
+    }
+
+    function test_SecondWithdrawRevertsAfterSweep() public {
+        address v = _vaultWith(1_000_000);
+        vm.startPrank(alice);
+        ReferenceVault(payable(v)).withdrawTo(alice);
+        vm.expectRevert(ReferenceVault.NothingToSweep.selector);
+        ReferenceVault(payable(v)).withdrawTo(alice);
+        vm.stopPrank();
+    }
+
+    /// @notice NOT TESTED HERE, DELIBERATELY: that a NATIVE send to the vault is
+    ///         sweepable through withdrawTo. On Arc, native USDC and the ERC-20 at
+    ///         0x3600...0000 share one balance via the precompile, so it should be.
+    ///         An etched mock has its own storage and cannot express that -- writing
+    ///         a mock that invented the behaviour would produce a passing test for a
+    ///         property nothing has measured. VERIFIED: the vault accepts a native
+    ///         send (test_VaultReceivesNativeUSDC). REASONED, pending a live probe:
+    ///         that the balance is then sweepable.
+    function test_NativeSweepIsALiveProbeNotAUnitTest() public {
+        address v = _vaultWith(0);
+        vm.deal(address(this), 1 ether);
+        (bool ok, ) = v.call{value: 0.5 ether}("");
+        assertTrue(ok);
+        assertEq(v.balance, 0.5 ether, "native arrives");
+        assertEq(MockUSDC(USDC).balanceOf(v), 0, "the mock does NOT model the shared ledger");
+    }
+}
+
+/// @dev Minimal ERC-20 for the etched Arc USDC address. Returns true, so SafeERC20
+///      is satisfied. Models nothing about the blocklist or the shared native ledger.
+contract MockUSDC {
+    mapping(address => uint256) public balanceOf;
+    function mint(address to, uint256 a) external { balanceOf[to] += a; }
+    function transfer(address to, uint256 amount) external returns (bool) {
+        require(balanceOf[msg.sender] >= amount, "insufficient");
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
     }
 }
