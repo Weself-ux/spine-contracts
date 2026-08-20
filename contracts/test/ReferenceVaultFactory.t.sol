@@ -15,9 +15,7 @@ contract ReferenceVaultFactoryTest is Test {
     function setUp() public { f = new ReferenceVaultFactory(); }
 
     function _bind(address who) internal returns (bytes32 id) {
-        vm.prank(who);
-        f.bind(WID);
-        id = f.idFor(WID, who);
+        id = f.bind(WID, who);
     }
 
     /// @notice THE VULNERABILITY. An unbound id must never deploy: owner would be
@@ -200,6 +198,34 @@ contract ReferenceVaultFactoryTest is Test {
         assertTrue(ok);
         assertEq(v.balance, 0.5 ether, "native arrives");
         assertEq(MockUSDC(USDC).balanceOf(v), 0, "the mock does NOT model the shared ledger");
+    }
+
+    // ------------------------------------------------------------ permissionless bind
+
+    /// @notice The safety argument, as a test. A third party binding for Alice can
+    ///         only ever record ALICE as the owner, because the owner is inside the id.
+    function test_AnyoneCanBindForSomeoneElse() public {
+        vm.prank(mallory);
+        bytes32 id = f.bind(WID, alice);
+        assertEq(id, f.idFor(WID, alice));
+        assertTrue(f.isSoleOwner(id, alice), "alice must be the sole owner");
+        assertFalse(f.isSoleOwner(id, mallory), "the binder gains nothing");
+    }
+
+    /// @notice Idempotency is load-bearing: a reverting second bind would let anyone
+    ///         front-run a user's bind and fail their transaction.
+    function test_BindIsIdempotentAndCannotBeGriefed() public {
+        vm.prank(mallory);
+        bytes32 first = f.bind(WID, alice);
+        vm.prank(alice);
+        bytes32 second = f.bind(WID, alice);
+        assertEq(first, second, "second bind must not revert or change the id");
+        assertTrue(f.isSoleOwner(first, alice));
+    }
+
+    function test_BindRejectsZeroOwner() public {
+        vm.expectRevert(ReferenceVaultFactory.ZeroOwner.selector);
+        f.bind(WID, address(0));
     }
 }
 

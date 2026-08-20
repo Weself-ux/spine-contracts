@@ -75,6 +75,7 @@ contract ReferenceVaultFactory is IWeselfVaultFactory {
     event Bound(bytes32 indexed id, bytes32 indexed weselfId, address indexed owner);
 
     error NotBound();
+    error ZeroOwner();
 
     constructor() {
         implementation = address(new ReferenceVault());
@@ -108,12 +109,26 @@ contract ReferenceVaultFactory is IWeselfVaultFactory {
 
     mapping(bytes32 => address) private _ownerOf;
 
-    /// @notice Bind an id to its owner. Callable by the owner only, so nobody can
-    ///         claim an id on someone else's behalf.
-    function bind(bytes32 weselfId) external returns (bytes32 id) {
-        id = keccak256(abi.encode(weselfId, msg.sender));
-        _ownerOf[id] = msg.sender;
-        emit Bound(id, weselfId, msg.sender);
+    /// @notice Bind an id to its owner. PERMISSIONLESS: anyone may bind on anyone's
+    ///         behalf, because the owner sits inside the id and the mapping is
+    ///         therefore self-authenticating. A caller can only ever write
+    ///         _ownerOf[idFor(w, X)] = X, so binding for a stranger records that
+    ///         stranger as the owner and buys the caller nothing but a gas bill.
+    /// @dev    Permissionless on purpose. It removes a user transaction from every
+    ///         product's onboarding and removes the NotBound failure mode from the
+    ///         auto-save path entirely. bind confers NO authority: registerRule still
+    ///         demands msg.sender == user, and funds still move only under a Permit2
+    ///         allowance the user granted themselves.
+    ///
+    ///         Idempotent, and that is load-bearing rather than a gas optimisation.
+    ///         If a second bind reverted, anyone could front-run a user's bind and
+    ///         make their transaction fail for free.
+    function bind(bytes32 weselfId, address owner) external returns (bytes32 id) {
+        if (owner == address(0)) revert ZeroOwner();
+        id = idFor(weselfId, owner);
+        if (_ownerOf[id] != address(0)) return id;
+        _ownerOf[id] = owner;
+        emit Bound(id, weselfId, owner);
     }
 
     function idFor(bytes32 weselfId, address owner) public pure returns (bytes32) {
