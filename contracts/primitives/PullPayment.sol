@@ -27,8 +27,16 @@ interface IERC20Minimal {
 ///
 ///      TRANSFER CONVENTION, ecosystem doctrine: use a low-level call with an
 ///      explicit return check where a failed transfer must be CAUGHT and credited
-///      (_payOrCredit). Use SafeERC20 where a failed transfer must REVERT the whole
-///      operation (withdrawClaimableTo). Never one convention throughout.
+///      (_payOrCredit). Where a failed transfer must REVERT the whole operation,
+///      revert explicitly (here withdrawClaimableTo checks _tryTransfer and reverts
+///      TransferFailed; standalone vaults such as ReferenceVault.withdrawTo use
+///      SafeERC20). Never apply one blind convention throughout.
+///
+///      SWEEPDUST BLOCKLIST PATTERN: never gate a function (such as dust sweeping or
+///      pool finalisation) on `claimable[addr] == 0` for an address that may be
+///      blocklisted. Because a blocked address cannot originate a claim transaction,
+///      its claimable balance cannot reach zero until the block lifts, permanently
+///      blocking any function gated on it.
 ///
 ///      Deliberately absent: any assertion on this contract's own balance. Native and
 ///      ERC-20 USDC share one ledger on Arc, so anyone can donate dust. A zero-balance
