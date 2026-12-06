@@ -26,6 +26,7 @@ the Weself ecosystem (**Tiplyfi · Parte · Safemi · Jubile · Spine**) on Arc.
 contracts/
   executor/
     PolicyExecutor.sol          Immutable rule executor (v1.1)
+    TipSplitBatcher.sol         Immutable async co-host tip-split distributor (T3)
   interfaces/
     IWeselfVaultFactory.sol     Deterministic CREATE2 vault factory contract
     IYieldStrategy.sol          Yield venue abstraction (Safemi implements)
@@ -39,6 +40,7 @@ contracts/
     ReferenceVaultFactory.sol   Reference IWeselfVaultFactory + ReferenceVault (v3)
   test/
     PolicyExecutor.t.sol        56 tests
+    TipSplitBatcher.t.sol       8 tests (incl. conservation & blocklist fuzz)
     TimelockedAdmin.t.sol       26 tests
     ReferenceVaultFactory.t.sol 22 tests
     PullPayment.t.sol           11 tests
