@@ -9,6 +9,7 @@ before the transaction was sent and confirmed against the receipt.
 | Contract | Address | Tx |
 |---|---|---|
 | `PolicyExecutor` v1.1 | `0xccAdE206373A5E845E0cdca1b7A7247769771c84` | `0x7529c5924a585339592e7ddd90165b23785a77be762ce348acaef3657cdfddea` |
+| `TipSplitBatcher` v1.0 | `0x00D7771d4ddb60Da2EAd156C9c131942dA62A8b8` | `0x08858493b28364b6d8045ef2c096231f4b4e63e31b2ee43068a87779624cde1d` |
 | `ReferenceVaultFactory` v3 | `0x86CD3841bcE21e588D78F0091f37EA274Df81723` | `0x71cd390a14f1403a9714d4c306cee3304b1f07a55de971c91c781bb07eee6be9` |
 
 Deployer `0x40C7329C3B39EBece3e0883DaF0dd1Eab6F504b7`, nonces 63 and 64.
@@ -31,6 +32,18 @@ says nothing about what code landed. Verify code separately.
 | `dailyLimit` | `500000000` = 500.000000 USDC, per user per UTC day |
 | Active keeper | `0xe8207182feE17FB5C6F0297aE7cCD0BAD6b8C7e6` (`setKeeper` tx `0xbc9d8b1184d812becd71464c47cda1c3379af12d2baafe420feca62c16e975df`) |
 | Verified by | `guardian()` returning the owner (function did not exist in v1.0) |
+
+### `TipSplitBatcher` v1.0 (T3 Async Co-Host Tip-Splitting)
+
+| | |
+|---|---|
+| Constructor | `(0x40C7329C3B39EBece3e0883DaF0dd1Eab6F504b7, 120, 500000000)` |
+| `owner()` | `0x40C7329C3B39EBece3e0883DaF0dd1Eab6F504b7` |
+| `delay()` | `120` s |
+| `dailyLimit()` | `500000000` = 500.000000 USDC per creator per UTC day |
+| `payoutToken()` | `0x3600000000000000000000000000000000000000` (Arc USDC ERC-20, 6 dp) |
+| Active keeper | `0xe8207182feE17FB5C6F0297aE7cCD0BAD6b8C7e6` (`setKeeper` tx `0x6e69d47271dcf49c2bc709e5b1d2504b5b2069b1e8c0afc845dcf587dde49d2c`, block `75910297`; `keepers() == true`) |
+| Fault isolation | Per-recipient `PullPayment` fallback (`claim()`) prevents one blocked co-host from stalling other co-hosts |
 
 ### `ReferenceVaultFactory` v3
 
@@ -87,6 +100,8 @@ canonical chain-verified test vector (`0x853537b2b565467d15dfeb22b03d80a899d228b
 | `GroupVault` impl v2 | `0x05f839c529Ac7FdD76192D5f1E0B690aBE25716E` | |
 | `PersonalVaultFactory` v2 | `0xeb835aB92C27ebb141BAd371306f80EbfD89C7b6` | Allowlisted on `PolicyExecutor` v1.1 (locked impl + `_syncFlex`) |
 | `PersonalVault` impl v2 | `0x1570f2f8DEcf4E610d8F3A4C3b1Ca1B9565e08ad` | `initialised() == true` verified on-chain |
+| `ClaimReceiverFactory` | `0xdC471109b629372Fe9A345d6AbcD73af8F1D9C71` | P1 Invite-Before-Pay ghost-creditor claim receiver factory |
+| `ClaimReceiver` impl | `0x987c0ac5A80e0B21c80dA4ecFAc0cC62265eedEC` | `initialised() == true` verified on-chain |
 
 ## Superseded / Abandoned -- Do Not Point Anything New At These
 
